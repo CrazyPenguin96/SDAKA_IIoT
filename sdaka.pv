@@ -1,0 +1,194 @@
+(************************************************************)
+(* SDAKA-like model: TSC onboarding + SD<->EC runtime AKA     *)
+(* ProVerif 2.05, controlled registration via private netCA  *)
+(************************************************************)
+
+(* Public network *)
+free net : channel.
+
+(* Private enrollment/onboarding channel (attacker cannot access) *)
+free netCA : channel [private].
+
+(* --- Tags / labels (declare one-by-one) --- *)
+const t_join           : bitstring.
+const t_join_resp      : bitstring.
+const t_ec_enroll      : bitstring.
+const t_ec_enroll_resp : bitstring.
+const t_hello          : bitstring.
+const t_challenge      : bitstring.
+const t_response       : bitstring.
+const t_finish         : bitstring.
+
+const fin1 : bitstring.
+const fin2 : bitstring.
+
+(* --- Crypto primitives --- *)
+fun pk(bitstring): bitstring.
+
+fun aenc(bitstring, bitstring): bitstring.
+reduc forall sk:bitstring, m:bitstring;
+  adec(sk, aenc(m, pk(sk))) = m.
+
+fun sign(bitstring, bitstring): bitstring.
+
+(* Trust anchor for TSC public key *)
+const skTSC : bitstring [private].   (* <-- 注意：这里用 const 私有常量，不用 free name *)
+const pkTSC : bitstring.
+equation pkTSC = pk(skTSC).
+
+(* Signature verification rule (single rule; pkTSC works via equation) *)
+reduc forall sk:bitstring, m:bitstring;
+  checksign(sign(sk, m), pk(sk)) = m.
+
+fun h(bitstring): bitstring.
+fun kdf(bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+
+(* --- Events --- *)
+event begin_SD(bitstring, bitstring, bitstring).                 (* PID, n1, epkSD *)
+event end_EC(bitstring, bitstring, bitstring, bitstring).        (* PID, n1, n2, epkSD *)
+
+event begin_EC(bitstring, bitstring, bitstring).                 (* PID, n1, n2 *)
+event end_SD(bitstring, bitstring, bitstring).                   (* PID, n1, n2 *)
+
+event accept_SD(bitstring, bitstring).                           (* PID, SKey *)
+event accept_EC(bitstring, bitstring).                           (* PID, SKey *)
+
+(* --- Security queries --- *)
+
+(* Secrecy as reachability: attacker learns k while SD/EC accepts it *)
+query pid, k: bitstring;
+  attacker(k) && event(accept_SD(pid,k)).
+
+query pid, k: bitstring;
+  attacker(k) && event(accept_EC(pid,k)).
+
+(* Injective agreement / mutual auth *)
+query pid, n1, n2, epkSD: bitstring;
+  inj-event(end_EC(pid,n1,n2,epkSD)) ==> inj-event(begin_SD(pid,n1,epkSD)).
+
+query pid, n1, n2: bitstring;
+  inj-event(end_SD(pid,n1,n2)) ==> inj-event(begin_EC(pid,n1,n2)).
+
+(***********************)
+(* TSC: controlled registration on netCA *)
+(***********************)
+
+(* SD onboarding: issue (PID, tokSD) bound to pkSDlt *)
+let TSC_SD =
+  !(
+    in(netCA, (=t_join, pkSDlt:bitstring));
+    new PID:bitstring;
+    let tokSD = sign(skTSC, (PID, pkSDlt)) in
+    let ct    = aenc((PID, tokSD), pkSDlt) in
+    out(netCA, (t_join_resp, ct))
+  ).
+
+(* EC enrollment: issue tokEC bound to pkEClt *)
+let TSC_EC =
+  !(
+    in(netCA, (=t_ec_enroll, pkEClt:bitstring));
+    let tokEC = sign(skTSC, pkEClt) in
+    out(netCA, (t_ec_enroll_resp, tokEC))
+  ).
+
+(***********************)
+(* EC: runtime responder *)
+(***********************)
+let EC =
+  new skEClt:bitstring;
+  let pkEClt = pk(skEClt) in
+
+  (* Controlled enrollment *)
+  out(netCA, (t_ec_enroll, pkEClt));
+  in(netCA, (=t_ec_enroll_resp, tokEC:bitstring));
+
+  !(
+    in(net, (=t_hello,
+             PID:bitstring, tokSD:bitstring,
+             epkSD:bitstring, n1:bitstring, sig1:bitstring));
+
+    (* Verify SD token => recover (PIDtok, pkSDlt) *)
+    let (PIDtok:bitstring, pkSDlt:bitstring) = checksign(tokSD, pkTSC) in
+
+    if PIDtok = PID then
+      (* Verify SD PoP signature *)
+      let m1:bitstring = checksign(sig1, pkSDlt) in
+      if m1 = (PID, epkSD, n1) then
+
+        new n2:bitstring;
+        new ss1:bitstring;
+        let c1   = aenc(ss1, epkSD) in
+        let sig2 = sign(skEClt, (PID, n1, n2, c1, pkEClt)) in
+
+        event begin_EC(PID, n1, n2);
+        out(net, (t_challenge, tokEC, pkEClt, n2, c1, sig2));
+
+        in(net, (=t_response, c2:bitstring, tag3:bitstring));
+
+        let ss2:bitstring  = adec(skEClt, c2) in
+        let tr             = (PID, epkSD, pkEClt, n1, n2, c1, c2) in
+        let SKey:bitstring = kdf(ss1, ss2, h(tr)) in
+
+        if tag3 = mac(SKey, (fin1, tr)) then
+          out(net, (t_finish, mac(SKey, (fin2, tr))));
+          event end_EC(PID, n1, n2, epkSD);
+          event accept_EC(PID, SKey)
+        else 0
+      else 0
+    else 0
+  ).
+
+(***********************)
+(* SD: onboarding + initiator *)
+(***********************)
+let SD =
+  new skSDlt:bitstring;
+  let pkSDlt = pk(skSDlt) in
+
+  (* Controlled onboarding *)
+  out(netCA, (t_join, pkSDlt));
+  in(netCA, (=t_join_resp, ct:bitstring));
+  let (PID:bitstring, tokSD:bitstring) = adec(skSDlt, ct) in
+
+  (* Runtime sessions *)
+  !(
+    new eskSD:bitstring;
+    let epkSD = pk(eskSD) in
+    new n1:bitstring;
+
+    let sig1 = sign(skSDlt, (PID, epkSD, n1)) in
+    event begin_SD(PID, n1, epkSD);
+    out(net, (t_hello, PID, tokSD, epkSD, n1, sig1));
+
+    in(net, (=t_challenge,
+             tokEC:bitstring, pkEClt:bitstring,
+             n2:bitstring, c1:bitstring, sig2:bitstring));
+
+    (* Verify EC token => recover pkEClt2 and match *)
+    let pkEClt2:bitstring = checksign(tokEC, pkTSC) in
+    if pkEClt2 = pkEClt then
+      let m2:bitstring = checksign(sig2, pkEClt) in
+      if m2 = (PID, n1, n2, c1, pkEClt) then
+
+        let ss1:bitstring = adec(eskSD, c1) in
+        new ss2:bitstring;
+        let c2:bitstring   = aenc(ss2, pkEClt) in
+
+        let tr             = (PID, epkSD, pkEClt, n1, n2, c1, c2) in
+        let SKey:bitstring = kdf(ss1, ss2, h(tr)) in
+
+        out(net, (t_response, c2, mac(SKey, (fin1, tr))));
+
+        in(net, (=t_finish, tag4:bitstring));
+        if tag4 = mac(SKey, (fin2, tr)) then
+          event end_SD(PID, n1, n2);
+          event accept_SD(PID, SKey)
+        else 0
+      else 0
+    else 0
+  ).
+
+process
+  ( TSC_SD | TSC_EC | EC | SD )
+
